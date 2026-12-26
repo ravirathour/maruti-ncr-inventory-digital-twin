@@ -8,7 +8,14 @@ import pandas as pd
 
 from src.config import compute_distance_matrix, get_nodes_df, get_skus_df
 from src.data_generator import generate_historical_demand, generate_initial_inventory
+from src.data_ingestion import (
+    build_data_templates,
+    validate_and_merge_inventory,
+    validate_and_merge_skus,
+    validate_historical_demand,
+)
 from src.database import (
+    detect_data_provenance,
     fetch_simulation_runs,
     fetch_table_counts,
     init_and_seed_db,
@@ -132,3 +139,47 @@ def test_end_to_end_ml_math_lp_pipeline(tmp_path: Path):
     assert run_id == 1
     runs = fetch_simulation_runs(db_path=db)
     assert len(runs) == 1
+
+
+def test_data_ingestion_validation_and_partial_merge(tmp_path: Path):
+    db = tmp_path / "ingest_twin.db"
+    init_and_seed_db(db_path=db)
+    inv = load_latest_inventory(db_path=db)
+    skus = get_skus_df()
+    hist = load_historical_demand(db_path=db)
+
+    # Templates generate cleanly
+    tpls = build_data_templates(inv, skus, hist)
+    assert len(tpls) == 3 and all(len(v) > 100 for v in tpls.values())
+
+    # Valid partial inventory upload updates 1 row & tags USER_UPLOADED
+    partial = pd.DataFrame(
+        [{"node_id": "DLR_DELHI", "sku_id": "SKU-BP-01", "on_hand_qty": 999, "in_transit_qty": 50}]
+    )
+    d_new, h_new, errs, warns = validate_and_merge_inventory(partial, inv)
+    assert errs == []
+    assert d_new is not None and h_new is not None
+    row = d_new[(d_new["node_id"] == "DLR_DELHI") & (d_new["sku_id"] == "SKU-BP-01")].iloc[0]
+    assert int(row["on_hand_qty"]) == 999
+    assert row["data_source"] == "USER_UPLOADED"
+    assert detect_data_provenance(pd.concat([d_new, h_new]), hist) == "MIXED"
+
+    # Negative stock rejected
+    bad_inv = pd.DataFrame(
+        [{"node_id": "DLR_DELHI", "sku_id": "SKU-BP-01", "on_hand_qty": -5, "in_transit_qty": 0}]
+    )
+    _, _, bad_errs, _ = validate_and_merge_inventory(bad_inv, inv)
+    assert len(bad_errs) > 0
+
+    # SKU cost override
+    sku_patch = pd.DataFrame(
+        [{"sku_id": "SKU-BP-01", "unit_cost_inr": 2100, "lead_time_days": 2.5, "ordering_cost_inr": 1700, "holding_rate_annual": 0.25}]
+    )
+    s_new, s_errs, _ = validate_and_merge_skus(sku_patch, skus)
+    assert s_errs == []
+    assert float(s_new[s_new["sku_id"] == "SKU-BP-01"]["unit_cost_inr"].iloc[0]) == 2100.0
+
+    # Demand upload validation (requires >= 120 rows)
+    clean_dem, dem_errs, _ = validate_historical_demand(hist.head(200))
+    assert dem_errs == [] and len(clean_dem) == 200
+    assert (clean_dem["data_source"] == "USER_UPLOADED").all()

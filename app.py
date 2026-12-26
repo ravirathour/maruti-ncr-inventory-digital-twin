@@ -1,8 +1,9 @@
 """AI-Driven Regional Spare Parts & Inventory Distribution Digital Twin for Maruti Suzuki India.
 
-Streamlit executive control tower covering Delhi NCR (Manesar & Gurugram Hubs -> 5 Dealerships).
-Clearly separates LIVE external telemetry (Open-Meteo weather, optional TomTom traffic)
-from SIMULATED Maruti operational data (inventory, historical demand, costs, freight).
+Interactive executive control tower covering Delhi NCR (Manesar & Gurugram Hubs -> 5 Dealerships).
+Supports LIVE Open-Meteo weather, optional LIVE TomTom traffic, USER-UPLOADED CSV/XLSX data
+overrides, inline spreadsheet editing, ML demand forecasting, EOQ/ROP/SS math, SciPy LP
+optimization, and SQLite persistence.
 """
 
 from __future__ import annotations
@@ -15,8 +16,17 @@ import plotly.express as px
 import streamlit as st
 from dotenv import load_dotenv
 
-from src.config import COLORS, SCENARIOS, STATUS_COLORS, get_nodes_df, get_skus_df
+from src.config import COLORS, SCENARIOS, STATUS_COLORS, get_nodes_df
+from src.data_generator import generate_initial_inventory
+from src.data_ingestion import (
+    build_data_templates,
+    read_uploaded_table,
+    validate_and_merge_inventory,
+    validate_and_merge_skus,
+    validate_historical_demand,
+)
 from src.database import (
+    detect_data_provenance,
     fetch_recent_traffic_logs,
     fetch_recent_transfers,
     fetch_recent_weather_logs,
@@ -25,13 +35,15 @@ from src.database import (
     init_and_seed_db,
     load_historical_demand,
     load_latest_inventory,
+    load_skus,
     log_forecast_metrics,
     log_inventory_snapshot,
     log_traffic,
     log_weather,
+    replace_historical_demand,
+    replace_skus,
     save_simulation_run,
 )
-from src.data_generator import generate_initial_inventory
 from src.external_apis import fetch_all_traffic, fetch_all_weather
 from src.forecasting import predict_scenario_forecast, train_and_evaluate_models
 from src.inventory_math import compute_inventory_policy, compute_network_kpis
@@ -40,10 +52,14 @@ from src.ui_components import (
     CUSTOM_CSS,
     build_abc_pareto_chart,
     build_actual_vs_pred_chart,
+    build_cost_breakdown_chart,
     build_horizon_forecast_chart,
+    build_kpi_gauge,
     build_ncr_distribution_map,
     build_optimizer_comparison_chart,
+    build_risk_heatmap,
     build_sankey_flow,
+    build_sensitivity_heatmap,
     build_status_donut,
     build_stock_vs_rop_chart,
     format_inr,
@@ -83,26 +99,26 @@ def _get_ml_bundle(cache_version: int = 1):
 
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_weather(refresh_token: int):
-    nodes_df = get_nodes_df()
-    return fetch_all_weather(nodes_df)
+    return fetch_all_weather(get_nodes_df())
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _cached_traffic(api_key: str, refresh_token: int):
-    nodes_df = get_nodes_df()
-    dlr_df = nodes_df[nodes_df["node_type"] == "DEALERSHIP"].copy()
+    dlr_df = get_nodes_df().query("node_type == 'DEALERSHIP'").copy()
     return fetch_all_traffic(dlr_df, api_key)
 
 
 _bootstrap_db()
 
-# Session counters for manual live refresh
+# Session counters for live refresh & ML retraining
 if "refresh_token" not in st.session_state:
     st.session_state.refresh_token = 0
 if "last_refresh_str" not in st.session_state:
     st.session_state.last_refresh_str = datetime.now().strftime("%d %b %Y, %H:%M:%S")
 if "ml_version" not in st.session_state:
     st.session_state.ml_version = 1
+if "scenario_choice" not in st.session_state:
+    st.session_state.scenario_choice = "Normal Operations"
 
 # ---------------------------------------------------------------------------
 # Sidebar Controls
@@ -110,7 +126,16 @@ if "ml_version" not in st.session_state:
 with st.sidebar:
     st.markdown("### 🎛️ Control Tower Settings")
 
-    scenario_name = st.selectbox("Planning Scenario", list(SCENARIOS.keys()), index=0)
+    scenario_names = list(SCENARIOS.keys())
+    scenario_name = st.selectbox(
+        "Planning Scenario",
+        scenario_names,
+        index=scenario_names.index(st.session_state.scenario_choice)
+        if st.session_state.scenario_choice in scenario_names
+        else 0,
+        key="sidebar_scenario_select",
+    )
+    st.session_state.scenario_choice = scenario_name
     sc = SCENARIOS[scenario_name]
     st.caption(sc["description"])
 
@@ -135,7 +160,7 @@ with st.sidebar:
     st.divider()
     st.markdown("### 🔎 Network Filters")
     nodes_df = get_nodes_df()
-    skus_df = get_skus_df()
+    skus_df = load_skus()
     all_dealers = nodes_df[nodes_df["node_type"] == "DEALERSHIP"]["node_name"].tolist()
     all_parts = skus_df["part_name"].tolist()
 
@@ -180,6 +205,8 @@ with st.sidebar:
         log_inventory_snapshot(d_new, h_new)
         st.toast("Generated & persisted a fresh simulated inventory snapshot.", icon="📦")
 
+    st.caption("Tip: Open the **📤 Upload & Edit Data** tab to upload CSV/Excel files or edit stock & costs inline.")
+
 # Guard empty multiselects
 if not selected_dealers:
     selected_dealers = all_dealers
@@ -190,12 +217,17 @@ if not selected_parts:
 # Load Data, Live Signals, ML Forecasts, Inventory Policy & LP Optimization
 # ---------------------------------------------------------------------------
 latest_inv = load_latest_inventory()
+hist_raw_df = load_historical_demand()
+data_provenance = detect_data_provenance(latest_inv, hist_raw_df)
+
 dealer_inv_all = latest_inv[latest_inv["node_type"] == "DEALERSHIP"].copy()
 hub_inv_all = latest_inv[latest_inv["node_type"] == "HUB"].copy()
 
 weather_df, weather_status, weather_live = _cached_weather(st.session_state.refresh_token)
 traffic_df, traffic_status, traffic_live = _cached_traffic(tomtom_key, st.session_state.refresh_token)
-traffic_configured = bool(tomtom_key and tomtom_key.strip() not in {"your_tomtom_api_key", "your_tomtom_api_key_here"})
+traffic_configured = bool(
+    tomtom_key and tomtom_key.strip() not in {"your_tomtom_api_key", "your_tomtom_api_key_here"}
+)
 
 weather_by_node = weather_df.set_index("node_id").to_dict(orient="index") if not weather_df.empty else {}
 
@@ -218,7 +250,6 @@ policy_all = compute_inventory_policy(
     extra_delay_days=extra_delay_days,
 )
 
-# Run LP optimizer over the full network (then filter views cleanly)
 transfers_all, hub_summary_df, opt_summary = optimize_transfers(
     policy_df=policy_all,
     hub_inv_df=hub_inv_all,
@@ -229,7 +260,6 @@ transfers_all, hub_summary_df, opt_summary = optimize_transfers(
 
 kpis = compute_network_kpis(policy_all, hub_inv_all, skus_df, opt_summary)
 
-# Handle save scenario run button
 if save_run_clicked:
     run_params = {
         "festive_flag": festive_flag,
@@ -238,6 +268,7 @@ if save_run_clicked:
         "service_level": service_level,
         "rain_override_mm": rain_override_mm,
         "hub_availability": hub_avail_factors,
+        "data_provenance": data_provenance,
     }
     log_weather(weather_df)
     log_traffic(traffic_df)
@@ -252,7 +283,7 @@ if save_run_clicked:
     )
     st.sidebar.success(f"Saved Run #{rid} to SQLite!")
 
-# Filtered views for tables & charts
+# Filtered views
 policy_view = policy_all[
     policy_all["node_name"].isin(selected_dealers) & policy_all["part_name"].isin(selected_parts)
 ].copy()
@@ -270,7 +301,7 @@ horizon_view = daily_horizon_df[
 ].copy()
 
 # ---------------------------------------------------------------------------
-# Hero Banner & Top Executive KPI Ribbon
+# Hero Banner & Executive KPI Ribbon
 # ---------------------------------------------------------------------------
 st.markdown(
     render_hero(
@@ -279,6 +310,7 @@ st.markdown(
         traffic_live=traffic_live,
         traffic_configured=traffic_configured,
         last_updated=st.session_state.last_refresh_str,
+        data_provenance=data_provenance,
     ),
     unsafe_allow_html=True,
 )
@@ -339,14 +371,23 @@ k6.markdown(
     unsafe_allow_html=True,
 )
 
-st.markdown("<div style='height:0.65rem'></div>", unsafe_allow_html=True)
+st.markdown("<div style='height:0.6rem'></div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------
-# Multi-Tab Workspace
+# Multi-Tab Interactive Workspace (7 Tabs)
 # ---------------------------------------------------------------------------
-tab_overview, tab_inventory, tab_ml, tab_opt, tab_live, tab_history = st.tabs(
+(
+    tab_overview,
+    tab_upload,
+    tab_inventory,
+    tab_ml,
+    tab_opt,
+    tab_live,
+    tab_history,
+) = st.tabs(
     [
-        "🗺️ Executive Overview & Map",
+        "🗺️ Executive Overview",
+        "📤 Upload & Edit Live Data",
         "📦 Inventory & Risk Tower",
         "🤖 ML Demand Forecasting",
         "🚚 Transfer Optimizer (LP)",
@@ -371,68 +412,312 @@ with tab_overview:
         st.plotly_chart(ncr_map, width="stretch")
         st.caption(
             "★ Navy Hubs: Manesar Regional & Gurugram Satellite | ● Dealerships sized by replenishment need & colored by stockout risk "
-            "| Arc width proportional to LP-recommended transfer volume (hover for live weather & traffic)."
+            "| Arc width proportional to LP-recommended transfer volume (hover any node or arc)."
         )
 
     with col_side:
+        g1, g2 = st.columns(2)
+        with g1:
+            st.plotly_chart(
+                build_kpi_gauge(
+                    kpis["expected_service_level_pct"],
+                    service_level * 100.0,
+                    "Cycle Service Level",
+                    COLORS["emerald"] if kpis["expected_service_level_pct"] >= service_level * 100 - 3 else COLORS["amber"],
+                ),
+                width="stretch",
+            )
+        with g2:
+            st.plotly_chart(
+                build_kpi_gauge(
+                    opt_summary["fill_rate_pct"],
+                    98.0,
+                    "LP Transfer Fill Rate",
+                    COLORS["teal"] if opt_summary["fill_rate_pct"] >= 95 else COLORS["orange"],
+                ),
+                width="stretch",
+            )
         st.plotly_chart(build_status_donut(policy_view), width="stretch")
 
-        st.markdown("#### 🚨 Priority Stockout Alerts")
-        alerts = policy_view[policy_view["risk_status"].isin(["CRITICAL", "REORDER NOW"])].head(6)
-        if alerts.empty:
-            st.success("All filtered SKU × Dealership pairs are healthy!")
+    st.plotly_chart(build_risk_heatmap(policy_view), width="stretch")
+
+    st.divider()
+    st.subheader("🔍 Interactive Dealership Drill-Down")
+    drill_dealer = st.selectbox("Select Dealership to Inspect", all_dealers, key="drill_dealer_select")
+    d_meta = nodes_df[nodes_df["node_name"] == drill_dealer].iloc[0]
+    d_policy = policy_all[policy_all["node_name"] == drill_dealer].copy()
+    d_transfers = (
+        transfers_all[transfers_all["dealership_name"] == drill_dealer].copy()
+        if not transfers_all.empty
+        else pd.DataFrame()
+    )
+    w_d = weather_by_node.get(d_meta["node_id"], {})
+    w_line = (
+        f"{w_d.get('temperature_2m')}°C · {w_d.get('precipitation')} mm · {w_d.get('weather_label')}"
+        if w_d.get("temperature_2m") is not None
+        else "Weather unavailable"
+    )
+    d_crit = int((d_policy["risk_status"] == "CRITICAL").sum())
+    d_req = int(d_policy["replenishment_qty"].sum())
+    d_val = float(d_policy["inventory_value_inr"].sum())
+    st.markdown(
+        f"""
+        <div class="spotlight-card">
+            <div class="spotlight-title">{drill_dealer} &nbsp;<span style="font-size:0.84rem;color:#64748B;">({d_meta['zone']} · {d_meta['role']})</span></div>
+            <div class="spotlight-meta">
+                <strong>On-Hand Value:</strong> {format_inr(d_val)} &nbsp;|&nbsp;
+                <strong>Critical SKUs:</strong> {d_crit} &nbsp;|&nbsp;
+                <strong>Recommended Inbound:</strong> {d_req:,} units &nbsp;|&nbsp;
+                <strong>Live Weather:</strong> {w_line}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    dc1, dc2 = st.columns([1.25, 1.0])
+    with dc1:
+        st.dataframe(
+            d_policy[
+                ["part_name", "on_hand_qty", "reorder_point", "days_of_supply", "risk_score", "risk_status", "replenishment_qty"]
+            ].rename(
+                columns={
+                    "part_name": "Part",
+                    "on_hand_qty": "On-Hand",
+                    "reorder_point": "ROP",
+                    "days_of_supply": "DoS (d)",
+                    "risk_score": "Risk",
+                    "risk_status": "Status",
+                    "replenishment_qty": "Need",
+                }
+            ),
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Risk": st.column_config.ProgressColumn("Risk", min_value=0, max_value=100, format="%d"),
+            },
+        )
+    with dc2:
+        if d_transfers.empty:
+            st.success(f"No inbound transfers needed for {drill_dealer} under current settings.")
         else:
             st.dataframe(
-                alerts[
-                    ["node_name", "part_name", "days_of_supply", "risk_score", "risk_status", "replenishment_qty"]
-                ].rename(
+                d_transfers[["hub_name", "part_name", "qty", "est_transit_hours", "total_transport_cost_inr", "priority"]].rename(
                     columns={
-                        "node_name": "Dealership",
+                        "hub_name": "From Hub",
                         "part_name": "Part",
-                        "days_of_supply": "DoS (d)",
-                        "risk_score": "Risk",
-                        "risk_status": "Status",
-                        "replenishment_qty": "Order Qty",
+                        "qty": "Units",
+                        "est_transit_hours": "ETA (h)",
+                        "total_transport_cost_inr": "Cost",
+                        "priority": "Priority",
                     }
                 ),
                 width="stretch",
                 hide_index=True,
-                height=210,
+                column_config={"Cost": st.column_config.NumberColumn("Cost", format="₹%.0f")},
             )
 
-    st.divider()
-    dlr_sum = (
-        policy_view.groupby("node_name", as_index=False)
-        .agg(
-            On_Hand_Units=("on_hand_qty", "sum"),
-            Inventory_Value_INR=("inventory_value_inr", "sum"),
-            Avg_DoS=("days_of_supply", "mean"),
-            Critical_SKUs=("risk_status", lambda s: int((s == "CRITICAL").sum())),
-            Reorder_SKUs=("risk_status", lambda s: int((s == "REORDER NOW").sum())),
-            Avg_Service_Level=("est_cycle_service_level_pct", "mean"),
-            Replen_Qty=("replenishment_qty", "sum"),
-            Replen_Value_INR=("replenishment_value_inr", "sum"),
-        )
-        .sort_values("Critical_SKUs", ascending=False)
-    )
-    st.subheader("Dealership Health Scorecard (Simulated Operational Data)")
-    st.dataframe(
-        dlr_sum,
-        width="stretch",
-        hide_index=True,
-        column_config={
-            "node_name": "Dealership",
-            "Inventory_Value_INR": st.column_config.NumberColumn("Inv. Value (INR)", format="₹%.0f"),
-            "Avg_DoS": st.column_config.NumberColumn("Avg DoS (days)", format="%.1f"),
-            "Avg_Service_Level": st.column_config.NumberColumn("Est. CSL (%)", format="%.1f%%"),
-            "Replen_Value_INR": st.column_config.NumberColumn("Replen. Value (INR)", format="₹%.0f"),
-        },
+# ================= TAB 2: UPLOAD & EDIT LIVE DATA =================
+with tab_upload:
+    st.subheader("📤 Upload Live Data or Edit Facts & Figures Inline")
+    st.info(
+        "Upload your own **CSV or Excel (`.xlsx`)** files — or directly double-click any cell in the interactive tables below — "
+        "to update stock levels, pricing, lead times, or historical demand. Every KPI, chart, map arc, risk alert, and LP transfer "
+        "plan updates **immediately** and saves into SQLite tagged as **`USER_UPLOADED`**."
     )
 
-# ================= TAB 2: INVENTORY & RISK CONTROL TOWER =================
+    templates = build_data_templates(latest_inv, skus_df, hist_raw_df)
+    with st.expander("📥 Step 1 — Download Ready-to-Edit CSV Templates", expanded=True):
+        td1, td2, td3 = st.columns(3)
+        td1.download_button(
+            "⬇️ Inventory Template (Hubs + Dealers)",
+            data=templates["inventory_template.csv"],
+            file_name="inventory_template.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+        td2.download_button(
+            "⬇️ SKU Costs & Lead Times Template",
+            data=templates["sku_parameters_template.csv"],
+            file_name="sku_parameters_template.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+        td3.download_button(
+            "⬇️ Historical Demand Template",
+            data=templates["historical_demand_template.csv"],
+            file_name="historical_demand_template.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+
+    up_sub1, up_sub2, up_sub3 = st.tabs(
+        ["📦 Inventory Upload & Editor", "💰 SKU Costs & Lead Times", "📈 Historical Demand (Retrain ML)"]
+    )
+
+    # --- Subtab A: Inventory Upload + Live Inline Editor ---
+    with up_sub1:
+        inv_file = st.file_uploader(
+            "Upload Dealership/Hub Inventory CSV or Excel (partial updates supported)",
+            type=["csv", "xlsx", "xls"],
+            key="inv_uploader",
+        )
+        if inv_file is not None:
+            try:
+                raw_inv = read_uploaded_table(inv_file)
+                st.caption(f"Preview of `{inv_file.name}` ({len(raw_inv)} rows):")
+                st.dataframe(raw_inv.head(10), width="stretch", hide_index=True)
+                d_new, h_new, errs, warns = validate_and_merge_inventory(raw_inv, latest_inv)
+                for e in errs:
+                    st.error(e)
+                for w in warns:
+                    st.warning(w)
+                if not errs and d_new is not None and h_new is not None:
+                    if st.button("✅ Apply Uploaded Inventory Live", type="primary", key="apply_inv_upload"):
+                        log_inventory_snapshot(d_new, h_new)
+                        st.success("Uploaded inventory applied & saved to SQLite! Refreshing control tower...")
+                        st.rerun()
+            except Exception as exc:
+                st.error(f"Could not read uploaded file: {exc}")
+
+        st.markdown("#### ✏️ Inline Live Stock Editor (Double-click any cell to edit)")
+        editor_df = latest_inv[
+            ["node_id", "node_name", "node_type", "sku_id", "on_hand_qty", "in_transit_qty", "data_source"]
+        ].copy()
+        edited_inv = st.data_editor(
+            editor_df,
+            width="stretch",
+            hide_index=True,
+            num_rows="fixed",
+            disabled=["node_id", "node_name", "node_type", "sku_id", "data_source"],
+            column_config={
+                "node_id": "Node ID",
+                "node_name": "Location",
+                "node_type": "Type",
+                "sku_id": "SKU",
+                "on_hand_qty": st.column_config.NumberColumn("On-Hand Qty", min_value=0, step=1),
+                "in_transit_qty": st.column_config.NumberColumn("In-Transit Qty", min_value=0, step=1),
+                "data_source": "Source",
+            },
+            key="inv_inline_editor",
+        )
+        if st.button("💾 Save Inline Inventory Edits Live", type="primary", key="save_inline_inv"):
+            changed_mask = (
+                (edited_inv["on_hand_qty"].astype(int) != editor_df["on_hand_qty"].astype(int))
+                | (edited_inv["in_transit_qty"].astype(int) != editor_df["in_transit_qty"].astype(int))
+            )
+            if not changed_mask.any():
+                st.info("No cell changes detected yet. Double-click an On-Hand or In-Transit value first.")
+            else:
+                updated_copy = edited_inv.copy()
+                updated_copy.loc[changed_mask, "data_source"] = "USER_UPLOADED"
+                d_ed = updated_copy[updated_copy["node_type"] == "DEALERSHIP"].copy()
+                h_ed = updated_copy[updated_copy["node_type"] == "HUB"].copy()
+                log_inventory_snapshot(d_ed, h_ed)
+                st.success(f"Updated {int(changed_mask.sum())} row(s) live in SQLite!")
+                st.rerun()
+
+    # --- Subtab B: SKU Pricing & Lead Times ---
+    with up_sub2:
+        sku_file = st.file_uploader(
+            "Upload SKU Parameters CSV or Excel",
+            type=["csv", "xlsx", "xls"],
+            key="sku_uploader",
+        )
+        if sku_file is not None:
+            try:
+                raw_sku = read_uploaded_table(sku_file)
+                st.dataframe(raw_sku.head(10), width="stretch", hide_index=True)
+                merged_skus, errs, warns = validate_and_merge_skus(raw_sku, skus_df)
+                for e in errs:
+                    st.error(e)
+                for w in warns:
+                    st.warning(w)
+                if not errs and merged_skus is not None:
+                    if st.button("✅ Apply Uploaded SKU Parameters", type="primary", key="apply_sku_upload"):
+                        replace_skus(merged_skus)
+                        st.success("SKU parameters updated! EOQ, inventory value, and freight costs recalculated.")
+                        st.rerun()
+            except Exception as exc:
+                st.error(f"Could not read SKU file: {exc}")
+
+        st.markdown("#### ✏️ Inline SKU Cost & Lead-Time Editor")
+        sku_edit_cols = [
+            "sku_id",
+            "part_name",
+            "abc_class",
+            "unit_cost_inr",
+            "lead_time_days",
+            "ordering_cost_inr",
+            "holding_rate_annual",
+            "weight_kg",
+        ]
+        edited_skus = st.data_editor(
+            skus_df[sku_edit_cols],
+            width="stretch",
+            hide_index=True,
+            num_rows="fixed",
+            disabled=["sku_id", "part_name"],
+            column_config={
+                "unit_cost_inr": st.column_config.NumberColumn("Unit Cost (₹)", min_value=1.0, step=50.0),
+                "lead_time_days": st.column_config.NumberColumn("Lead Time (days)", min_value=0.25, max_value=30.0, step=0.25),
+                "ordering_cost_inr": st.column_config.NumberColumn("Order Cost (₹)", min_value=10.0, step=50.0),
+                "holding_rate_annual": st.column_config.NumberColumn("Holding Rate", min_value=0.01, max_value=1.0, step=0.01, format="%.2f"),
+                "weight_kg": st.column_config.NumberColumn("Weight (kg)", min_value=0.05, step=0.1),
+            },
+            key="sku_inline_editor",
+        )
+        if st.button("💾 Save SKU Parameter Edits Live", type="primary", key="save_inline_skus"):
+            full_skus = skus_df.set_index("sku_id").copy()
+            for _, row in edited_skus.iterrows():
+                for c in ["abc_class", "unit_cost_inr", "lead_time_days", "ordering_cost_inr", "holding_rate_annual", "weight_kg"]:
+                    full_skus.loc[row["sku_id"], c] = row[c]
+            replace_skus(full_skus.reset_index())
+            st.success("SKU parameters saved to SQLite! All financial & EOQ metrics updated.")
+            st.rerun()
+
+    # --- Subtab C: Historical Demand Upload (Retrain ML) ---
+    with up_sub3:
+        st.caption(
+            "Required columns: `date`, `dealership_id`, `sku_id`, `demand_qty` (minimum 120 rows). "
+            "Optional columns: `is_festive`, `rain_mm`, `temp_c`."
+        )
+        dem_file = st.file_uploader(
+            "Upload Historical Daily Demand CSV or Excel",
+            type=["csv", "xlsx", "xls"],
+            key="dem_uploader",
+        )
+        if dem_file is not None:
+            try:
+                raw_dem = read_uploaded_table(dem_file)
+                st.caption(f"Preview of `{dem_file.name}` ({len(raw_dem)} rows):")
+                st.dataframe(raw_dem.head(10), width="stretch", hide_index=True)
+                clean_dem, errs, warns = validate_historical_demand(raw_dem)
+                for e in errs:
+                    st.error(e)
+                for w in warns:
+                    st.warning(w)
+                if not errs and clean_dem is not None:
+                    if st.button("🚀 Replace Demand & Retrain ML Models", type="primary", key="apply_dem_upload"):
+                        replace_historical_demand(clean_dem)
+                        st.session_state.ml_version += 1
+                        st.success(f"Loaded {len(clean_dem):,} demand rows and queued ML retraining!")
+                        st.rerun()
+            except Exception as exc:
+                st.error(f"Could not read demand file: {exc}")
+
+    st.divider()
+    rc1, rc2 = st.columns([2.2, 1.0])
+    rc1.caption(f"Current Active Data Provenance: **{data_provenance}** | Revert anytime back to the original simulated dataset.")
+    if rc2.button("↩️ Reset All to Simulated Demo Data", width="stretch"):
+        init_and_seed_db(force_reseed=True)
+        st.session_state.ml_version += 1
+        st.toast("Reset SQLite database back to default simulated demo data.", icon="↩️")
+        st.rerun()
+
+# ================= TAB 3: INVENTORY & RISK CONTROL TOWER =================
 with tab_inventory:
     st.subheader("Inventory Policy Engine — Safety Stock, ROP, EOQ & Stockout Risk")
-    c_f1, c_f2 = st.columns([2, 1])
+    c_f1, c_f2, c_f3 = st.columns([1.6, 0.9, 1.1])
     with c_f1:
         status_filter = st.multiselect(
             "Filter Risk Status",
@@ -440,12 +725,21 @@ with tab_inventory:
             default=["CRITICAL", "REORDER NOW", "WATCH", "HEALTHY", "OVERSTOCK"],
         )
     with c_f2:
-        st.caption(
-            f"Formulas: **z = {policy_all['z_score_target'].iloc[0]:.3f}** ({service_level*100:.0f}% CSL) | "
-            "**SS** = ⌈z√(Lσ²_d + μ²_dσ²_L)⌉ | **EOQ** = √(2DS/H)"
-        )
+        abc_filter = st.multiselect("ABC Class", ["A", "B", "C"], default=["A", "B", "C"])
+    with c_f3:
+        search_q = st.text_input("Search SKU / Part / Dealership", placeholder="e.g., Brake, Delhi, SKU-CL-02")
 
-    inv_tbl = policy_view[policy_view["risk_status"].isin(status_filter)].copy()
+    inv_tbl = policy_view[
+        policy_view["risk_status"].isin(status_filter) & policy_view["abc_class"].isin(abc_filter)
+    ].copy()
+    if search_q.strip():
+        q = search_q.strip().lower()
+        inv_tbl = inv_tbl[
+            inv_tbl["node_name"].str.lower().str.contains(q)
+            | inv_tbl["part_name"].str.lower().str.contains(q)
+            | inv_tbl["sku_id"].str.lower().str.contains(q)
+        ]
+
     display_cols = [
         "node_name",
         "sku_id",
@@ -504,12 +798,13 @@ with tab_inventory:
         st.plotly_chart(build_stock_vs_rop_chart(policy_view), width="stretch")
     with c_ch2:
         st.plotly_chart(build_abc_pareto_chart(policy_view), width="stretch")
+    st.plotly_chart(build_cost_breakdown_chart(kpis, opt_summary), width="stretch")
 
-# ================= TAB 3: ML DEMAND FORECASTING =================
+# ================= TAB 4: ML DEMAND FORECASTING =================
 with tab_ml:
     st.subheader("Machine Learning Demand Forecasting Pipeline")
     st.info(
-        f"**Zero-Leakage Chronological Validation:** Trained on **{ml_bundle.train_rows:,}** simulated daily observations "
+        f"**Zero-Leakage Chronological Validation:** Trained on **{ml_bundle.train_rows:,}** observations "
         f"and evaluated out-of-sample on the most recent **{ml_bundle.test_rows:,}** observations (80/20 date split). "
         f"Champion model selected by lowest RMSE: **{ml_bundle.best_model_name}**."
     )
@@ -548,9 +843,13 @@ with tab_ml:
         build_actual_vs_pred_chart(ml_bundle.test_predictions_df, ml_bundle.best_model_name),
         width="stretch",
     )
-    st.plotly_chart(build_horizon_forecast_chart(horizon_view), width="stretch")
+    cs1, cs2 = st.columns([1.05, 1.0])
+    with cs1:
+        st.plotly_chart(build_horizon_forecast_chart(horizon_view), width="stretch")
+    with cs2:
+        st.plotly_chart(build_sensitivity_heatmap(policy_view), width="stretch")
 
-# ================= TAB 4: TRANSFER OPTIMIZER (LP) =================
+# ================= TAB 5: TRANSFER OPTIMIZER (LP) =================
 with tab_opt:
     st.subheader("Hub-to-Dealership Distribution Optimizer (SciPy Linear Program / HiGHS)")
     st.caption(
@@ -561,7 +860,12 @@ with tab_opt:
     o1, o2, o3, o4 = st.columns(4)
     o1.metric("Requested Units", f"{opt_summary['total_requested_units']:,}")
     o2.metric("LP Allocated Units", f"{opt_summary['allocated_units']:,}", f"{opt_summary['fill_rate_pct']:.1f}% fill")
-    o3.metric("Unmet Shortage", f"{opt_summary['unmet_shortage_units']:,}", delta=f"{opt_summary['unmet_shortage_units'] - opt_summary['baseline_shortage_units']} vs base", delta_color="inverse")
+    o3.metric(
+        "Unmet Shortage",
+        f"{opt_summary['unmet_shortage_units']:,}",
+        delta=f"{opt_summary['unmet_shortage_units'] - opt_summary['baseline_shortage_units']} vs base",
+        delta_color="inverse",
+    )
     o4.metric(
         "Avg Cost / Unit Shipped",
         f"₹{opt_summary['avg_unit_cost_opt_inr']:.2f}",
@@ -639,15 +943,12 @@ with tab_opt:
         with st.expander(f"⚠️ View {len(opt_summary['shortages_detail'])} Unmet Shortage Exceptions (Hub Capacity Constrained)"):
             st.dataframe(pd.DataFrame(opt_summary["shortages_detail"]), width="stretch", hide_index=True)
 
-# ================= TAB 5: LIVE WEATHER & TRAFFIC =================
+# ================= TAB 6: LIVE WEATHER & TRAFFIC =================
 with tab_live:
     st.subheader("Live External Operating Conditions — Delhi NCR")
     col_w_hdr, col_t_hdr = st.columns(2)
     with col_w_hdr:
-        if weather_live:
-            st.success(f"🌦️ {weather_status}")
-        else:
-            st.warning(f"🌦️ {weather_status}")
+        st.success(f"🌦️ {weather_status}") if weather_live else st.warning(f"🌦️ {weather_status}")
     with col_t_hdr:
         if traffic_live:
             st.success(f"🚦 {traffic_status}")
@@ -731,11 +1032,11 @@ with tab_live:
     if not traffic_live:
         st.caption(
             "To activate real-time road congestion multipliers, create a free developer key at developer.tomtom.com, "
-            "add `TOMTOM_API_KEY=...` to `.env`, or paste it into the sidebar password box. Without a live key, "
-            "traffic delay defaults neutrally to `1.0x` and is never fabricated."
+            "add `TOMTOM_API_KEY=...` to `.env` / Streamlit Secrets, or paste it into the sidebar password box. "
+            "Without a live key, traffic delay defaults neutrally to `1.0x` and is never fabricated."
         )
 
-# ================= TAB 6: HISTORY & SQLITE LOGS =================
+# ================= TAB 7: HISTORY & SQLITE LOGS =================
 with tab_history:
     st.subheader("SQLite Historical Persistence & Audit Logs")
     ch1, ch2 = st.columns([1.0, 2.0])
@@ -780,23 +1081,22 @@ with tab_history:
 
     with st.expander("Recent Live Weather API Logs"):
         w_logs = fetch_recent_weather_logs(35)
-        st.dataframe(w_logs, width="stretch", hide_index=True) if not w_logs.empty else st.caption("No weather logs yet. Click Refresh Live.")
+        st.dataframe(w_logs, width="stretch", hide_index=True) if not w_logs.empty else st.caption("No weather logs yet.")
     with st.expander("Recent Live Traffic API Logs"):
         t_logs = fetch_recent_traffic_logs(35)
-        st.dataframe(t_logs, width="stretch", hide_index=True) if not t_logs.empty else st.caption("No traffic logs yet. Click Refresh Live.")
+        st.dataframe(t_logs, width="stretch", hide_index=True) if not t_logs.empty else st.caption("No traffic logs yet.")
     with st.expander("Recent Persisted Transfer Recommendations"):
         tr_logs = fetch_recent_transfers(limit=100)
-        st.dataframe(tr_logs, width="stretch", hide_index=True) if not tr_logs.empty else st.caption("No saved transfer plans yet. Save a scenario run.")
+        st.dataframe(tr_logs, width="stretch", hide_index=True) if not tr_logs.empty else st.caption("No saved transfer plans yet.")
 
 # ---------------------------------------------------------------------------
 # Transparency Footer
 # ---------------------------------------------------------------------------
 st.markdown(
-    """
+    f"""
     <div class="disclaimer-bar">
         <strong>Academic &amp; Portfolio Transparency Notice:</strong>
-        All dealership/hub stock levels, historical daily demand (365 days), unit costs, lead times, and freight rates are
-        <strong>simulated demonstration data</strong> stored locally in SQLite (<code>data/digital_twin.db</code>).
+        Active operational data provenance: <strong>{data_provenance}</strong> (stored locally in <code>data/digital_twin.db</code>).
         This application does <strong>not</strong> access Maruti Suzuki India's private ERP, DMS, WMS, or dealership sales systems.
         Weather readings are live external observations from <strong>Open-Meteo</strong>; road traffic is live from
         <strong>TomTom Traffic Flow</strong> only when a valid <code>TOMTOM_API_KEY</code> is configured.

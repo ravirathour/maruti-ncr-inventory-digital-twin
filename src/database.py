@@ -424,3 +424,42 @@ def fetch_recent_transfers(run_id: int | None = None, limit: int = 100, db_path:
             f"SELECT * FROM transfer_recommendations ORDER BY id DESC LIMIT {int(limit)}",
             conn,
         )
+
+
+def load_skus(db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Load SKU catalog (reflects any user-uploaded parameter overrides)."""
+    with get_connection(db_path) as conn:
+        df = pd.read_sql_query("SELECT * FROM skus ORDER BY abc_class, sku_id", conn)
+    return df if not df.empty else get_skus_df()
+
+
+def replace_skus(skus_df: pd.DataFrame, db_path: Path = DB_PATH) -> None:
+    """Persist updated SKU catalog parameters into SQLite."""
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM skus")
+        skus_df.to_sql("skus", conn, if_exists="append", index=False)
+        conn.commit()
+
+
+def replace_historical_demand(demand_df: pd.DataFrame, db_path: Path = DB_PATH) -> None:
+    """Replace historical_demand table with validated user-uploaded rows."""
+    df = demand_df.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+    cols = ["date", "dealership_id", "sku_id", "demand_qty", "is_festive", "rain_mm", "temp_c", "data_source"]
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM historical_demand")
+        df[cols].to_sql("historical_demand", conn, if_exists="append", index=False)
+        conn.commit()
+
+
+def detect_data_provenance(inv_df: pd.DataFrame, hist_df: pd.DataFrame) -> str:
+    """Return concise provenance label: 'USER_UPLOADED', 'MIXED', or 'SIMULATED'."""
+    inv_sources = set(inv_df["data_source"].dropna().unique()) if not inv_df.empty else set()
+    hist_sources = set(hist_df["data_source"].dropna().unique()) if not hist_df.empty else set()
+    all_src = inv_sources | hist_sources
+    if all_src == {"USER_UPLOADED"}:
+        return "USER_UPLOADED"
+    if "USER_UPLOADED" in all_src:
+        return "MIXED"
+    return "SIMULATED"
+

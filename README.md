@@ -30,6 +30,7 @@ maruti_digital_twin/
 ├── src/
 │   ├── config.py               # Hubs, dealerships, GPS coords, 8 SKUs, scenarios, Haversine/road distance
 │   ├── data_generator.py       # 365-day simulated demand & realistic initial stock profiles
+│   ├── data_ingestion.py       # CSV/Excel live upload validation, templates & safe partial merges
 │   ├── database.py             # SQLite schema, idempotent seeding, logging & history queries
 │   ├── external_apis.py        # Open-Meteo batch weather & optional TomTom live traffic clients
 │   ├── forecasting.py          # Chronological 80/20 ML pipeline (Random Forest, GBR, Ridge)
@@ -70,7 +71,12 @@ maruti_digital_twin/
 - Manesar Hub Disruption
 - Custom Scenario (interactive sliders for uplift, service level, transit delay, rain override, and hub capacity)
 
-### 5. SQLite Persistence (`data/digital_twin.db`)
+### 5. Live Data Upload & Inline Editor (`src/data_ingestion.py`)
+- Download ready-to-edit CSV templates for **Inventory (Hubs + Dealerships)**, **SKU Costs & Lead Times**, and **Historical Demand**.
+- Upload `.csv` or `.xlsx` files (supports partial row overrides!) or edit facts & figures directly inline via the interactive spreadsheet editor — updating KPIs, gauges, heatmaps, maps, ML models, and LP transfers immediately.
+- Provenance badges dynamically show `SIMULATED`, `HYBRID`, or `USER_UPLOADED`.
+
+### 6. SQLite Persistence (`data/digital_twin.db`)
 Persists `nodes`, `skus`, `historical_demand` (14,600 rows), `inventory_snapshots`, `weather_logs`, `traffic_logs`, `simulation_runs`, `transfer_recommendations`, and `forecast_metrics`.
 
 ---

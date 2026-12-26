@@ -63,11 +63,32 @@ CUSTOM_CSS = """
         background: #FFFFFF;
         border: 1px solid #E2E8F0;
         border-top: 3.5px solid #0B2E6B;
-        border-radius: 11px;
-        padding: 0.82rem 0.95rem;
-        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+        border-radius: 12px;
+        padding: 0.85rem 0.98rem;
+        box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
         height: 100%;
+        transition: transform 0.18s ease, box-shadow 0.18s ease;
     }
+    .kpi-card:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 8px 20px rgba(11, 46, 107, 0.10);
+    }
+    .spotlight-card {
+        background: linear-gradient(135deg, #FFFFFF 0%, #F1F5F9 100%);
+        border: 1px solid #CBD5E1;
+        border-left: 5px solid #0B2E6B;
+        border-radius: 12px;
+        padding: 0.95rem 1.15rem;
+        margin-bottom: 0.7rem;
+    }
+    .spotlight-title { font-size: 1.08rem; font-weight: 750; color: #0F172A; margin: 0; }
+    .spotlight-meta  { font-size: 0.82rem; color: #475569; margin-top: 0.2rem; }
+    .pill-user { background: rgba(168, 85, 247, 0.25); color: #F3E8FF; border: 1px solid rgba(192, 132, 252, 0.65); }
+    @keyframes pulseDot {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.45; }
+    }
+    .live-dot { animation: pulseDot 1.8s infinite; display: inline-block; }
     .kpi-label {
         font-size: 0.73rem;
         font-weight: 650;
@@ -120,18 +141,26 @@ def render_hero(
     traffic_live: bool,
     traffic_configured: bool,
     last_updated: str,
-) -> None:
+    data_provenance: str = "SIMULATED",
+) -> str:
     w_pill = (
-        '<span class="pill pill-live">● LIVE Weather: Open-Meteo</span>'
+        '<span class="pill pill-live"><span class="live-dot">●</span> LIVE Weather: Open-Meteo</span>'
         if weather_live
         else '<span class="pill pill-warn">○ Weather: Unavailable</span>'
     )
     if traffic_live:
-        t_pill = '<span class="pill pill-live">● LIVE Traffic: TomTom</span>'
+        t_pill = '<span class="pill pill-live"><span class="live-dot">●</span> LIVE Traffic: TomTom</span>'
     elif traffic_configured:
         t_pill = '<span class="pill pill-warn">○ Traffic: API Error</span>'
     else:
         t_pill = '<span class="pill pill-off">○ Traffic: Key Not Set</span>'
+
+    if data_provenance == "USER_UPLOADED":
+        d_pill = '<span class="pill pill-user">▲ USER UPLOADED DATA ACTIVE</span>'
+    elif data_provenance == "MIXED":
+        d_pill = '<span class="pill pill-user">◐ HYBRID: Uploaded + Simulated</span>'
+    else:
+        d_pill = '<span class="pill pill-sim">◆ SIMULATED: Inventory &amp; Demand</span>'
 
     html = f"""
     <div class="hero-banner">
@@ -143,7 +172,7 @@ def render_hero(
         <div class="badge-row">
             {w_pill}
             {t_pill}
-            <span class="pill pill-sim">◆ SIMULATED: Inventory, Demand &amp; Freight</span>
+            {d_pill}
             <span class="pill pill-off">Updated: {last_updated} IST</span>
         </div>
     </div>
@@ -526,4 +555,172 @@ def build_optimizer_comparison_chart(opt_summary: Dict) -> go.Figure:
         title="Transport & Handling Cost: Baseline vs LP Optimizer",
     )
     fig.update_layout(showlegend=False, margin=dict(l=10, r=10, t=45, b=10), height=320)
+    return fig
+
+
+def build_risk_heatmap(policy_df: pd.DataFrame) -> go.Figure:
+    """Interactive Dealership × Spare Part stockout risk matrix heatmap."""
+    pivot_score = policy_df.pivot_table(
+        index="node_name", columns="part_name", values="risk_score", aggfunc="mean", fill_value=0
+    )
+    pivot_dos = policy_df.pivot_table(
+        index="node_name", columns="part_name", values="days_of_supply", aggfunc="mean", fill_value=0
+    )
+    pivot_oh = policy_df.pivot_table(
+        index="node_name", columns="part_name", values="on_hand_qty", aggfunc="sum", fill_value=0
+    )
+    pivot_rop = policy_df.pivot_table(
+        index="node_name", columns="part_name", values="reorder_point", aggfunc="sum", fill_value=0
+    )
+
+    hover_text = []
+    for dlr in pivot_score.index:
+        row_t = []
+        for part in pivot_score.columns:
+            sc = pivot_score.loc[dlr, part]
+            dos = pivot_dos.loc[dlr, part]
+            oh = int(pivot_oh.loc[dlr, part])
+            rop = int(pivot_rop.loc[dlr, part])
+            row_t.append(
+                f"<b>{dlr}</b><br>{part}<br>"
+                f"Risk Score: {sc:.0f} / 100<br>"
+                f"Days of Supply: {dos:.1f} d<br>"
+                f"On-Hand: {oh:,} | ROP: {rop:,}"
+            )
+        hover_text.append(row_t)
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=pivot_score.values,
+            x=list(pivot_score.columns),
+            y=list(pivot_score.index),
+            colorscale=[
+                [0.0, "#10B981"],
+                [0.35, "#FDE047"],
+                [0.65, "#F97316"],
+                [1.0, "#DC2626"],
+            ],
+            zmin=0,
+            zmax=100,
+            text=[[f"{v:.0f}" for v in row] for row in pivot_score.values],
+            texttemplate="%{text}",
+            textfont=dict(size=12, color="#0F172A"),
+            hovertext=hover_text,
+            hoverinfo="text",
+            colorbar=dict(title="Risk Score"),
+        )
+    )
+    fig.update_layout(
+        title="Stockout Risk Heatmap (Dealership × SKU, 0 = Safe → 100 = Critical)",
+        xaxis_title="",
+        yaxis_title="",
+        margin=dict(l=10, r=10, t=46, b=10),
+        height=340,
+    )
+    return fig
+
+
+def build_kpi_gauge(value: float, target: float, title: str, bar_color: str = COLORS["emerald"]) -> go.Figure:
+    """Compact executive radial gauge for Service Level or Fill Rate."""
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge+number+delta",
+            value=round(float(value), 1),
+            number={"suffix": "%", "font": {"size": 26, "color": "#0F172A"}},
+            delta={"reference": round(float(target), 1), "suffix": " pp"},
+            title={"text": title, "font": {"size": 13, "color": "#475569"}},
+            gauge={
+                "axis": {"range": [0, 100], "tickwidth": 1},
+                "bar": {"color": bar_color},
+                "steps": [
+                    {"range": [0, 75], "color": "#FEE2E2"},
+                    {"range": [75, 90], "color": "#FEF3C7"},
+                    {"range": [90, 100], "color": "#D1FAE5"},
+                ],
+                "threshold": {
+                    "line": {"color": COLORS["navy"], "width": 3},
+                    "thickness": 0.78,
+                    "value": target,
+                },
+            },
+        )
+    )
+    fig.update_layout(margin=dict(l=18, r=18, t=42, b=12), height=225)
+    return fig
+
+
+def build_cost_breakdown_chart(kpis: Dict, opt_summary: Dict) -> go.Figure:
+    """Stacked/grouped comparison of annual supply chain cost components."""
+    df = pd.DataFrame(
+        {
+            "Cost Component": [
+                "Annual Holding Cost",
+                "Annual Ordering Cost",
+                "Current Cycle Freight (LP)",
+                "Baseline Freight (Nearest-Hub)",
+            ],
+            "Amount (INR)": [
+                kpis.get("annual_holding_cost_inr", 0.0),
+                kpis.get("annual_ordering_cost_inr", 0.0),
+                opt_summary.get("optimized_transport_cost_inr", 0.0),
+                opt_summary.get("baseline_transport_cost_inr", 0.0),
+            ],
+            "Category": ["Inventory", "Inventory", "Distribution", "Distribution"],
+        }
+    )
+    fig = px.bar(
+        df,
+        x="Cost Component",
+        y="Amount (INR)",
+        color="Category",
+        text_auto=",.0f",
+        color_discrete_map={"Inventory": COLORS["navy"], "Distribution": COLORS["teal"]},
+        title="Supply Chain Cost Breakdown (INR)",
+    )
+    fig.update_layout(margin=dict(l=10, r=10, t=44, b=10), height=320, xaxis_title="")
+    return fig
+
+
+def build_sensitivity_heatmap(policy_base_df: pd.DataFrame) -> go.Figure:
+    """Interactive What-If sensitivity matrix: Demand Surge % × Transit Delay (days) → Critical SKUs."""
+    uplifts = [-10, 0, 15, 30, 45]
+    delays = [0.0, 0.5, 1.0, 1.5, 2.0]
+
+    z_vals = []
+    hover_vals = []
+    for dl in delays:
+        row_z, row_h = [], []
+        for up in uplifts:
+            mult = 1.0 + up / 100.0
+            fcst = (policy_base_df["forecast_daily_demand"] * mult).clip(lower=0.5)
+            eff_lt = policy_base_df["effective_lead_time_days"] + dl
+            crit_cnt = int((policy_base_df["on_hand_qty"] < fcst * eff_lt).sum())
+            row_z.append(crit_cnt)
+            row_h.append(
+                f"Demand Surge: {up:+d}%<br>Extra Delay: +{dl:.1f} days<br><b>Projected Critical Pairs: {crit_cnt} / {len(policy_base_df)}</b>"
+            )
+        z_vals.append(row_z)
+        hover_vals.append(row_h)
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=z_vals,
+            x=[f"{u:+d}%" for u in uplifts],
+            y=[f"+{d:.1f} d" for d in delays],
+            colorscale=[[0.0, "#10B981"], [0.4, "#FDE047"], [0.7, "#F97316"], [1.0, "#DC2626"]],
+            text=[[str(v) for v in r] for r in z_vals],
+            texttemplate="%{text}",
+            textfont=dict(size=13, color="#0F172A"),
+            hovertext=hover_vals,
+            hoverinfo="text",
+            colorbar=dict(title="Critical Pairs"),
+        )
+    )
+    fig.update_layout(
+        title="What-If Stress Matrix: Critical Stockout Pairs (Demand Surge × Transit Delay)",
+        xaxis_title="Additional Demand Uplift (%)",
+        yaxis_title="Additional Lead-Time Delay (days)",
+        margin=dict(l=10, r=10, t=46, b=10),
+        height=320,
+    )
     return fig
