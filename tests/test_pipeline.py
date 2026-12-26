@@ -1,0 +1,134 @@
+"""Automated unit & integration tests for the Maruti NCR Inventory Digital Twin."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+from src.config import compute_distance_matrix, get_nodes_df, get_skus_df
+from src.data_generator import generate_historical_demand, generate_initial_inventory
+from src.database import (
+    fetch_simulation_runs,
+    fetch_table_counts,
+    init_and_seed_db,
+    load_historical_demand,
+    load_latest_inventory,
+    save_simulation_run,
+)
+from src.external_apis import fetch_all_traffic
+from src.forecasting import predict_scenario_forecast, train_and_evaluate_models
+from src.inventory_math import compute_inventory_policy, compute_network_kpis
+from src.optimizer import optimize_transfers
+
+
+def test_distance_matrix_and_catalog():
+    nodes = get_nodes_df()
+    skus = get_skus_df()
+    dist = compute_distance_matrix()
+    assert len(nodes) == 7  # 2 hubs + 5 dealerships
+    assert len(skus) == 8
+    assert len(dist) == 10  # 2 hubs * 5 dealerships
+    assert (dist["road_km"] > 0).all()
+    assert (dist["road_km"] >= dist["air_km"]).all()
+
+
+def test_database_seed_and_persistence(tmp_path: Path):
+    db = tmp_path / "test_twin.db"
+    init_and_seed_db(db_path=db)
+    counts = fetch_table_counts(db_path=db).set_index("Table")["Row Count"].to_dict()
+    assert counts["nodes"] == 7
+    assert counts["skus"] == 8
+    assert counts["historical_demand"] == 365 * 5 * 8
+    assert counts["inventory_snapshots"] == (5 + 2) * 8
+
+    # Idempotency check
+    init_and_seed_db(db_path=db)
+    counts2 = fetch_table_counts(db_path=db).set_index("Table")["Row Count"].to_dict()
+    assert counts2["historical_demand"] == counts["historical_demand"]
+
+    hist = load_historical_demand(db_path=db)
+    inv = load_latest_inventory(db_path=db)
+    assert not hist.empty and not inv.empty
+
+
+def test_traffic_never_fabricates_without_key():
+    dlr_df = get_nodes_df()
+    dlr_df = dlr_df[dlr_df["node_type"] == "DEALERSHIP"]
+    tdf, msg, is_live = fetch_all_traffic(dlr_df, api_key="")
+    assert is_live is False
+    assert (tdf["status"] == "NOT_CONFIGURED").all()
+    assert tdf["current_speed_kmph"].isna().all()
+    assert "not fabricated" in msg.lower()
+
+
+def test_end_to_end_ml_math_lp_pipeline(tmp_path: Path):
+    db = tmp_path / "e2e_twin.db"
+    init_and_seed_db(db_path=db)
+
+    hist = load_historical_demand(db_path=db)
+    skus = get_skus_df()
+    dealer_inv, hub_inv = generate_initial_inventory(seed=108)
+
+    bundle = train_and_evaluate_models(hist)
+    assert len(bundle.metrics_df) == 3
+    assert bundle.metrics_df["rmse"].notna().all()
+    assert bundle.metrics_df["r2"].iloc[0] > 0.50
+
+    pair_fcst, horizon = predict_scenario_forecast(
+        bundle=bundle,
+        weather_by_node={},
+        festive_flag=1,
+        demand_uplift_pct=25,
+        rain_override_mm=10.0,
+        horizon_days=14,
+    )
+    assert len(pair_fcst) == 5 * 8
+    assert len(horizon) == 14 * 5 * 8
+    assert (pair_fcst["forecast_daily_demand"] > 0).all()
+
+    policy = compute_inventory_policy(
+        dealer_inv_df=dealer_inv,
+        skus_df=skus,
+        pair_forecast_df=pair_fcst,
+        service_level=0.95,
+        extra_delay_days=0.5,
+    )
+    assert (policy["safety_stock"] > 0).all()
+    assert (policy["eoq"] > 0).all()
+    assert (policy["reorder_point"] >= policy["safety_stock"]).all()
+    assert policy["risk_status"].isin(["CRITICAL", "REORDER NOW", "WATCH", "HEALTHY", "OVERSTOCK"]).all()
+
+    # Normal LP run
+    transfers, hub_sum, opt_summary = optimize_transfers(policy, hub_inv, skus)
+    assert opt_summary["allocated_units"] >= 0
+    assert opt_summary["fill_rate_pct"] >= 0.0
+    # Strict hub capacity check
+    for _, hs in hub_sum.iterrows():
+        assert hs["dispatched_units"] <= hs["effective_available_units"]
+
+    # Hub disruption stress test (Manesar at 25%)
+    _, hub_sum_d, opt_sum_d = optimize_transfers(
+        policy, hub_inv, skus, hub_availability_factors={"HUB_MANESAR": 0.25, "HUB_GURUGRAM": 1.0}
+    )
+    assert opt_sum_d["unmet_shortage_units"] >= 0
+    for _, hs in hub_sum_d.iterrows():
+        assert hs["dispatched_units"] <= hs["effective_available_units"]
+
+    kpis = compute_network_kpis(policy, hub_inv, skus, opt_summary)
+    assert kpis["inventory_value_inr"] > 0
+    assert kpis["annual_holding_cost_inr"] > 0
+
+    run_id = save_simulation_run(
+        scenario_name="Peak Festive (Diwali)",
+        params={"service_level": 0.95},
+        kpis=kpis,
+        opt_summary=opt_summary,
+        transfers_df=transfers,
+        live_weather_ok=False,
+        live_traffic_ok=False,
+        db_path=db,
+    )
+    assert run_id == 1
+    runs = fetch_simulation_runs(db_path=db)
+    assert len(runs) == 1
