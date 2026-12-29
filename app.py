@@ -8,6 +8,7 @@ optimization, and SQLite persistence.
 
 from __future__ import annotations
 
+import importlib
 import os
 from datetime import datetime
 
@@ -16,6 +17,7 @@ import plotly.express as px
 import streamlit as st
 from dotenv import load_dotenv
 
+import src.external_apis as _external_apis_mod
 from src.config import COLORS, SCENARIOS, STATUS_COLORS, get_nodes_df
 from src.data_generator import generate_initial_inventory
 from src.data_ingestion import (
@@ -44,7 +46,13 @@ from src.database import (
     replace_skus,
     save_simulation_run,
 )
-from src.external_apis import fetch_all_traffic, fetch_all_weather, simulate_traffic_demo
+
+# Ensure newly added functions are picked up if Streamlit hot-reloads app.py
+if not hasattr(_external_apis_mod, "simulate_traffic_demo"):
+    _external_apis_mod = importlib.reload(_external_apis_mod)
+fetch_all_traffic = _external_apis_mod.fetch_all_traffic
+fetch_all_weather = _external_apis_mod.fetch_all_weather
+simulate_traffic_demo = _external_apis_mod.simulate_traffic_demo
 from src.forecasting import predict_scenario_forecast, train_and_evaluate_models
 from src.inventory_math import compute_inventory_policy, compute_network_kpis
 from src.optimizer import optimize_transfers
