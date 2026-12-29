@@ -198,3 +198,53 @@ def fetch_all_traffic(
         f"TomTom API unavailable ({'; '.join(errors[:2]) or 'check key/quota'})",
         False,
     )
+
+
+def simulate_traffic_demo(
+    dealerships_df: pd.DataFrame,
+    profile: str = "Moderate Rush Hour",
+) -> Tuple[pd.DataFrame, str]:
+    """Generate explicitly labelled SIMULATED traffic conditions for demo purposes ONLY.
+
+    Never labeled as 'LIVE' or 'TOMTOM'. Only invoked when the user explicitly turns on
+    Simulated Traffic Demo mode in the sidebar while no live TomTom API key is active.
+    """
+    fetched_at = _now_ist_str()
+    presets = {
+        "Light / Free-Flow": (39.0, 44.0, 0.04),
+        "Moderate Rush Hour": (25.0, 42.0, 0.08),
+        "Heavy NCR Congestion": (15.5, 42.0, 0.12),
+    }
+    base_spd, ff_spd, spread = presets.get(profile, presets["Moderate Rush Hour"])
+    # Deterministic per-city corridor offsets so Delhi/Gurugram feel slightly busier
+    city_factor = {
+        "Delhi": 0.86,
+        "Gurugram": 0.90,
+        "Noida": 0.96,
+        "Ghaziabad": 0.93,
+        "Faridabad": 1.04,
+    }
+    rows = []
+    for _, node in dealerships_df.iterrows():
+        mult = city_factor.get(str(node.get("city", "")), 1.0)
+        cur_spd = round(max(8.0, min(ff_spd, base_spd * mult)), 1)
+        ratio = max(0.18, min(1.0, cur_spd / ff_spd))
+        delay_mult = round(min(2.2, max(1.0, 0.90 / ratio)), 2) if ratio < 0.85 else 1.0
+        rows.append(
+            {
+                "fetched_at": fetched_at,
+                "node_id": node["node_id"],
+                "node_name": node["node_name"],
+                "current_speed_kmph": cur_spd,
+                "free_flow_speed_kmph": ff_spd,
+                "congestion_ratio": round(ratio, 3),
+                "delay_multiplier": delay_mult,
+                "confidence": None,
+                "status": "SIMULATED",
+                "data_source": f"SIMULATED DEMO ({profile})",
+            }
+        )
+    return (
+        pd.DataFrame(rows),
+        f"SIMULATED Traffic Demo active ({profile}) — NOT live TomTom data",
+    )

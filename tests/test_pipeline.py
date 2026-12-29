@@ -23,7 +23,7 @@ from src.database import (
     load_latest_inventory,
     save_simulation_run,
 )
-from src.external_apis import fetch_all_traffic
+from src.external_apis import fetch_all_traffic, simulate_traffic_demo
 from src.forecasting import predict_scenario_forecast, train_and_evaluate_models
 from src.inventory_math import compute_inventory_policy, compute_network_kpis
 from src.optimizer import optimize_transfers
@@ -67,6 +67,17 @@ def test_traffic_never_fabricates_without_key():
     assert (tdf["status"] == "NOT_CONFIGURED").all()
     assert tdf["current_speed_kmph"].isna().all()
     assert "not fabricated" in msg.lower()
+
+
+def test_simulated_traffic_demo_is_explicitly_labeled():
+    dlr_df = get_nodes_df()
+    dlr_df = dlr_df[dlr_df["node_type"] == "DEALERSHIP"]
+    sim_df, sim_msg = simulate_traffic_demo(dlr_df, profile="Heavy NCR Congestion")
+    assert len(sim_df) == 5
+    assert (sim_df["status"] == "SIMULATED").all()
+    assert sim_df["data_source"].str.contains("SIMULATED DEMO").all()
+    assert (sim_df["delay_multiplier"] > 1.0).all()
+    assert "not live" in sim_msg.lower()
 
 
 def test_end_to_end_ml_math_lp_pipeline(tmp_path: Path):

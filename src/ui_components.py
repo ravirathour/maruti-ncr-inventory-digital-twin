@@ -142,6 +142,7 @@ def render_hero(
     traffic_configured: bool,
     last_updated: str,
     data_provenance: str = "SIMULATED",
+    traffic_simulated: bool = False,
 ) -> str:
     w_pill = (
         '<span class="pill pill-live"><span class="live-dot">●</span> LIVE Weather: Open-Meteo</span>'
@@ -150,6 +151,8 @@ def render_hero(
     )
     if traffic_live:
         t_pill = '<span class="pill pill-live"><span class="live-dot">●</span> LIVE Traffic: TomTom</span>'
+    elif traffic_simulated:
+        t_pill = '<span class="pill pill-warn">◆ Traffic: SIMULATED DEMO (not live)</span>'
     elif traffic_configured:
         t_pill = '<span class="pill pill-warn">○ Traffic: API Error</span>'
     else:
@@ -287,6 +290,7 @@ def build_ncr_distribution_map(
         w = w_map.get(r["node_id"], {})
         t = t_map.get(r["node_id"], {})
         w_str = f"{w.get('temperature_2m')}°C, {w.get('precipitation')} mm ({w.get('weather_label')})" if w.get("temperature_2m") is not None else "N/A"
+        t_label = "LIVE" if t.get("status") == "LIVE" else ("SIMULATED" if t.get("status") == "SIMULATED" else "STATUS")
         t_str = f"{t.get('current_speed_kmph')} / {t.get('free_flow_speed_kmph')} km/h" if t.get("current_speed_kmph") is not None else "Not connected"
         d_hovers.append(
             f"<b>{r['node_name']}</b> [{lbl}]<br>"
@@ -296,7 +300,7 @@ def build_ncr_distribution_map(
             f"Critical SKUs: {int(r['critical_cnt'])} | Reorder SKUs: {int(r['reorder_cnt'])}<br>"
             f"Replenishment Need: {int(r['replen_qty']):,} units ({format_inr(r['replen_val'])})<br>"
             f"Weather (LIVE): {w_str}<br>"
-            f"Traffic (LIVE): {t_str}"
+            f"Traffic ({t_label}): {t_str}"
         )
 
     fig.add_trace(

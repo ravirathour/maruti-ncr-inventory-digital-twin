@@ -44,7 +44,7 @@ from src.database import (
     replace_skus,
     save_simulation_run,
 )
-from src.external_apis import fetch_all_traffic, fetch_all_weather
+from src.external_apis import fetch_all_traffic, fetch_all_weather, simulate_traffic_demo
 from src.forecasting import predict_scenario_forecast, train_and_evaluate_models
 from src.inventory_math import compute_inventory_policy, compute_network_kpis
 from src.optimizer import optimize_transfers
@@ -181,6 +181,18 @@ with st.sidebar:
         value=env_tomtom,
         help="Set TOMTOM_API_KEY in .env, Streamlit Cloud Secrets, or paste locally. Never committed to Git.",
     )
+    use_sim_traffic = st.checkbox(
+        "Simulate traffic (Demo only — not live)",
+        value=False,
+        help="Explicitly simulates NCR traffic congestion when no TomTom key is active. Always labelled SIMULATED.",
+    )
+    sim_traffic_profile = "Moderate Rush Hour"
+    if use_sim_traffic:
+        sim_traffic_profile = st.selectbox(
+            "Demo Traffic Profile",
+            ["Light / Free-Flow", "Moderate Rush Hour", "Heavy NCR Congestion"],
+            index=1,
+        )
 
     st.divider()
     st.markdown("### 🔄 Data Refresh & Persistence")
@@ -228,6 +240,11 @@ traffic_df, traffic_status, traffic_live = _cached_traffic(tomtom_key, st.sessio
 traffic_configured = bool(
     tomtom_key and tomtom_key.strip() not in {"your_tomtom_api_key", "your_tomtom_api_key_here"}
 )
+traffic_simulated = False
+if (not traffic_live) and use_sim_traffic:
+    dlr_only_df = nodes_df[nodes_df["node_type"] == "DEALERSHIP"].copy()
+    traffic_df, traffic_status = simulate_traffic_demo(dlr_only_df, profile=sim_traffic_profile)
+    traffic_simulated = True
 
 weather_by_node = weather_df.set_index("node_id").to_dict(orient="index") if not weather_df.empty else {}
 
@@ -311,6 +328,7 @@ st.markdown(
         traffic_configured=traffic_configured,
         last_updated=st.session_state.last_refresh_str,
         data_provenance=data_provenance,
+        traffic_simulated=traffic_simulated,
     ),
     unsafe_allow_html=True,
 )
@@ -952,6 +970,8 @@ with tab_live:
     with col_t_hdr:
         if traffic_live:
             st.success(f"🚦 {traffic_status}")
+        elif traffic_simulated:
+            st.warning(f"🚦 {traffic_status}")
         elif traffic_configured:
             st.warning(f"🚦 {traffic_status}")
         else:
